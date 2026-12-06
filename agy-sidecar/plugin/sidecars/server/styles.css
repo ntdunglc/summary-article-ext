@@ -27,6 +27,7 @@ body {
 @media (min-width: 761px) { .report-head .back { display: none; } }
 
 .bar { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 12px 12px 8px; }
+.bar-actions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
 .bar-title { display: flex; flex-direction: column; min-width: 0; }
 .bar-title .muted { font-size: 12px; }
 

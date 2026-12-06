@@ -102,7 +102,7 @@ chrome.runtime.onInstalled.addListener((details) => {
   });
 });
 
-// Helper executed in tab context to show a status toast
+// Helper executed in tab context to show a status toast (Trusted-Types-safe, zero innerHTML)
 function showPageToast(message, isSuccess = true, isWarning = false, conversationId = null) {
   const TOAST_ID = '__ai_summarizer_toast__';
   const existing = document.getElementById(TOAST_ID);
@@ -112,13 +112,13 @@ function showPageToast(message, isSuccess = true, isWarning = false, conversatio
   toast.id = TOAST_ID;
 
   const bgColor = !isSuccess
-    ? 'rgba(127, 29, 29, 0.95)'
+    ? 'rgba(127, 29, 29, 0.96)'
     : isWarning
-      ? 'rgba(45, 30, 10, 0.95)'
-      : 'rgba(24, 24, 27, 0.95)';
+      ? 'rgba(45, 30, 10, 0.96)'
+      : 'rgba(24, 24, 27, 0.96)';
 
   const borderColor = !isSuccess
-    ? '1px solid rgba(239, 68, 68, 0.3)'
+    ? '1px solid rgba(239, 68, 68, 0.45)'
     : isWarning
       ? '1px solid rgba(245, 158, 11, 0.45)'
       : '1px solid rgba(255, 255, 255, 0.15)';
@@ -127,74 +127,136 @@ function showPageToast(message, isSuccess = true, isWarning = false, conversatio
     position: 'fixed',
     top: '20px',
     right: '20px',
+    maxWidth: '480px',
     zIndex: '2147483647',
     display: 'flex',
     alignItems: 'center',
     gap: '10px',
-    padding: '12px 18px',
+    padding: '12px 16px',
     backgroundColor: bgColor,
     color: '#ffffff',
     fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
-    fontSize: '14px',
+    fontSize: '13.5px',
     fontWeight: '500',
     lineHeight: '1.4',
-    borderRadius: '8px',
-    boxShadow: '0 10px 25px -5px rgba(0, 0, 0, 0.3), 0 8px 10px -6px rgba(0, 0, 0, 0.3)',
+    borderRadius: '10px',
+    boxShadow: '0 10px 25px -5px rgba(0, 0, 0, 0.35), 0 8px 10px -6px rgba(0, 0, 0, 0.3)',
     border: borderColor,
     backdropFilter: 'blur(10px)',
     webkitBackdropFilter: 'blur(10px)',
     opacity: '0',
     transform: 'translateY(-10px)',
     transition: 'opacity 0.25s ease, transform 0.25s ease',
-    pointerEvents: conversationId ? 'auto' : 'none',
+    pointerEvents: (conversationId || !isSuccess) ? 'auto' : 'none',
     userSelect: 'none'
   });
 
-  const iconSvg = !isSuccess
-    ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`
-    : isWarning
-      ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`
-      : `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>`;
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNS, 'svg');
+  svg.setAttribute('width', '18');
+  svg.setAttribute('height', '18');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', !isSuccess ? '#ef4444' : isWarning ? '#f59e0b' : '#22c55e');
+  svg.setAttribute('stroke-width', '2.5');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.style.flexShrink = '0';
 
-  const actionHtml = conversationId
-    ? `<a href="antigravity://c/${conversationId}" data-agy-open="${conversationId}" style="margin-left:6px;padding:4px 10px;border-radius:6px;background:rgba(139,92,246,0.25);border:1px solid rgba(167,139,250,0.45);color:#ddd6fe;text-decoration:none;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;">Open AGY ↗</a>`
-    : '';
-
-  toast.innerHTML = `${iconSvg}<span>${message}</span>${actionHtml}`;
-  if (conversationId) {
-    const btn = toast.querySelector('[data-agy-open]');
-    if (btn) {
-      btn.addEventListener('click', (e) => {
-        e.preventDefault();
-        btn.textContent = 'Opening…';
-        try {
-          chrome.runtime.sendMessage({ type: 'openAgySession', conversationId }, (res) => {
-            if (chrome.runtime.lastError || !res?.ok) {
-              window.location.href = `antigravity://c/${conversationId}`;
-            } else {
-              btn.textContent = 'Opened ✓';
-            }
-          });
-        } catch (_) {
-          window.location.href = `antigravity://c/${conversationId}`;
-        }
-      });
-    }
+  const addShape = (tag, attrs) => {
+    const el = document.createElementNS(svgNS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    svg.appendChild(el);
+  };
+  if (!isSuccess) {
+    addShape('circle', { cx: '12', cy: '12', r: '10' });
+    addShape('line', { x1: '12', y1: '8', x2: '12', y2: '12' });
+    addShape('line', { x1: '12', y1: '16', x2: '12.01', y2: '16' });
+  } else if (isWarning) {
+    addShape('path', { d: 'm21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z' });
+    addShape('line', { x1: '12', y1: '9', x2: '12', y2: '13' });
+    addShape('line', { x1: '12', y1: '17', x2: '12.01', y2: '17' });
+  } else {
+    addShape('path', { d: 'M20 6L9 17l-5-5' });
   }
-  document.body.appendChild(toast);
+  toast.appendChild(svg);
+
+  const span = document.createElement('span');
+  span.style.wordBreak = 'break-word';
+  span.textContent = String(message ?? '');
+  toast.appendChild(span);
+
+  const dismiss = () => {
+    toast.style.opacity = '0';
+    toast.style.transform = 'translateY(-10px)';
+    setTimeout(() => {
+      if (toast.parentNode) toast.parentNode.removeChild(toast);
+    }, 300);
+  };
+
+  if (conversationId) {
+    const btn = document.createElement('a');
+    btn.href = `antigravity://c/${conversationId}`;
+    btn.dataset.agyOpen = conversationId;
+    btn.textContent = 'Open AGY ↗';
+    Object.assign(btn.style, {
+      marginLeft: '6px',
+      padding: '4px 10px',
+      borderRadius: '6px',
+      background: 'rgba(139,92,246,0.25)',
+      border: '1px solid rgba(167,139,250,0.45)',
+      color: '#ddd6fe',
+      textDecoration: 'none',
+      fontSize: '12px',
+      fontWeight: '600',
+      cursor: 'pointer',
+      whiteSpace: 'nowrap',
+      flexShrink: '0'
+    });
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      btn.textContent = 'Opening…';
+      try {
+        chrome.runtime.sendMessage({ type: 'openAgySession', conversationId }, (res) => {
+          if (chrome.runtime.lastError || !res?.ok) {
+            window.location.href = `antigravity://c/${conversationId}`;
+          } else {
+            btn.textContent = 'Opened ✓';
+          }
+        });
+      } catch (_) {
+        window.location.href = `antigravity://c/${conversationId}`;
+      }
+    });
+    toast.appendChild(btn);
+  } else if (!isSuccess) {
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = '×';
+    closeBtn.setAttribute('aria-label', 'Dismiss');
+    Object.assign(closeBtn.style, {
+      marginLeft: '4px',
+      padding: '0 4px',
+      background: 'transparent',
+      border: 'none',
+      color: 'rgba(255,255,255,0.75)',
+      fontSize: '18px',
+      lineHeight: '1',
+      cursor: 'pointer',
+      flexShrink: '0'
+    });
+    closeBtn.addEventListener('click', dismiss);
+    toast.appendChild(closeBtn);
+  }
+
+  (document.body || document.documentElement).appendChild(toast);
 
   requestAnimationFrame(() => {
     toast.style.opacity = '1';
     toast.style.transform = 'translateY(0)';
   });
 
-  setTimeout(() => {
-    toast.style.opacity = '0';
-    toast.style.transform = 'translateY(-10px)';
-    setTimeout(() => {
-      if (toast.parentNode) toast.parentNode.removeChild(toast);
-    }, 300);
-  }, conversationId ? 5500 : 3000);
+  setTimeout(dismiss, !isSuccess ? 7000 : conversationId ? 5500 : 3500);
 }
 
 async function sendPromptToAgySession(message, senderTabId, closeTabAfter = false) {
@@ -235,12 +297,14 @@ async function sendPromptToAgySession(message, senderTabId, closeTabAfter = fals
 
     if (closeTabAfter && senderTabId) {
       await chrome.tabs.remove(senderTabId).catch(() => {});
-      return true;
+      return { ok: true, conversationId: data.conversationId || null };
     }
 
     if (senderTabId) {
       const isWarning = !!message.hasWarning;
-      const prefix = data.reused ? 'Already in AGY' : 'Sent to AGY';
+      const prefix = data.reused
+        ? (data.archived ? 'Already in AGY (archived)' : 'Already in AGY')
+        : 'Sent to AGY';
       const displayName = data.modelDisplayName || 'Gemini 4 Neon (High)';
       const shortModel = displayName.replace(/^Gemini\s+/i, '');
       const toastMsg = `${prefix} (${data.workspace || 'summaries'} • ${shortModel})${data.conversationId ? ' • ' + data.conversationId.slice(0, 8) : ''}`;
@@ -248,7 +312,7 @@ async function sendPromptToAgySession(message, senderTabId, closeTabAfter = fals
         target: { tabId: senderTabId },
         func: showPageToast,
         args: [toastMsg, true, isWarning, data.conversationId || null]
-      }).catch(() => {});
+      }).catch((e) => console.error('Failed to inject success toast:', e));
 
       await chrome.action.setBadgeText({ text: isWarning ? '!' : '✓', tabId: senderTabId });
       await chrome.action.setBadgeBackgroundColor({ color: isWarning ? '#f59e0b' : '#10b981', tabId: senderTabId });
@@ -256,23 +320,38 @@ async function sendPromptToAgySession(message, senderTabId, closeTabAfter = fals
         chrome.action.setBadgeText({ text: '', tabId: senderTabId });
       }, 2500);
     }
-    return true;
+    return { ok: true, conversationId: data.conversationId || null };
   } catch (err) {
     console.error('Failed to start AGY session:', err);
-    if (senderTabId) {
-      await chrome.scripting.executeScript({
-        target: { tabId: senderTabId },
-        func: showPageToast,
-        args: [`AGY bridge error: ${err.message}`, false, false]
-      }).catch(() => {});
+    const isNetworkErr = err instanceof TypeError || /failed to fetch/i.test(err?.message || '');
+    const errorToast = isNetworkErr
+      ? 'AGY bridge unreachable on :8787 — is Antigravity running?'
+      : `AGY bridge error: ${err.message}`;
+    const toastTabIds = new Set();
+    if (senderTabId) toastTabIds.add(senderTabId);
+    try {
+      const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      if (activeTab?.id && activeTab.url && /^https?:\/\//i.test(activeTab.url)) {
+        toastTabIds.add(activeTab.id);
+      }
+    } catch (_) {}
 
+    for (const tid of toastTabIds) {
+      await chrome.scripting.executeScript({
+        target: { tabId: tid },
+        func: showPageToast,
+        args: [errorToast, false, false]
+      }).catch((e) => console.error(`Failed to inject error toast on tab ${tid}:`, e));
+    }
+
+    if (senderTabId) {
       await chrome.action.setBadgeText({ text: '!', tabId: senderTabId });
       await chrome.action.setBadgeBackgroundColor({ color: '#ef4444', tabId: senderTabId });
       setTimeout(() => {
         chrome.action.setBadgeText({ text: '', tabId: senderTabId });
-      }, 2500);
+      }, 6000);
     }
-    return false;
+    return { ok: false, error: errorToast };
   }
 }
 
@@ -469,7 +548,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-chrome.runtime.onMessage.addListener(async (message, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const senderTabId = sender?.tab?.id;
 
   if (message.type === 'extractionDebugLog') {
@@ -488,145 +567,159 @@ chrome.runtime.onMessage.addListener(async (message, sender, sendResponse) => {
   }
 
   if (message.type === 'openAgySession' && message.conversationId) {
-    fetch(`http://127.0.0.1:8787/api/open-agy?id=${encodeURIComponent(message.conversationId)}`)
-      .then((r) => r.json())
-      .then((res) => sendResponse(res))
-      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    (async () => {
+      try {
+        const r = await fetch(`http://127.0.0.1:8787/api/open-agy?id=${encodeURIComponent(message.conversationId)}`);
+        const res = await r.json();
+        sendResponse(res);
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || String(err) });
+      }
+    })();
     return true;
   }
 
   if (message.type === 'checkPendingAction') {
-    if (senderTabId) {
-      const actionKey = `pendingAction_${senderTabId}`;
-      const actionResult = await chrome.storage.session.get(actionKey);
-      const action = actionResult ? actionResult[actionKey] : null;
-      if (action === 'summarize_and_replace' || action === 'summarize_and_close' || action === 'summarize_and_replace_running') {
-        console.log(`%c[Service Worker] checkPendingAction -> triggering extraction on tab ${senderTabId} (action: ${action})`, 'color: #8b5cf6;');
-        await chrome.storage.session.set({ [actionKey]: 'summarize_and_replace_running' });
-        sendResponse({ shouldExtract: true, action: action });
-        return true;
+    (async () => {
+      if (senderTabId) {
+        const actionKey = `pendingAction_${senderTabId}`;
+        const actionResult = await chrome.storage.session.get(actionKey);
+        const action = actionResult ? actionResult[actionKey] : null;
+        if (action === 'summarize_and_replace' || action === 'summarize_and_close' || action === 'summarize_and_replace_running') {
+          console.log(`%c[Service Worker] checkPendingAction -> triggering extraction on tab ${senderTabId} (action: ${action})`, 'color: #8b5cf6;');
+          await chrome.storage.session.set({ [actionKey]: 'summarize_and_replace_running' });
+          sendResponse({ shouldExtract: true, action: action });
+          return;
+        }
       }
-    }
-    sendResponse({ shouldExtract: false });
+      sendResponse({ shouldExtract: false });
+    })();
     return true;
   }
 
   if (message.type === 'summarizeYouTubeFromHome') {
     console.log(`%c[Service Worker] Summarize from Home received for URL: ${message.videoUrl}`, 'color: #8b5cf6; font-weight: bold;');
-    const service = await ensureAgyDefaultMigrated();
-    if (service === 'antigravity' || service === 'agy') {
-      await sendPromptToAgySession({
-        videoUrl: message.videoUrl,
-        videoId: message.videoId,
-        videoTitle: message.videoTitle || ''
-      }, senderTabId, false);
-      sendResponse({ ok: true });
-      return true;
-    }
-    chrome.tabs.create({
-      url: message.videoUrl,
-      active: true
-    }, (newTab) => {
-      const storageKey = `pendingAction_${newTab.id}`;
-      chrome.storage.session.set({ [storageKey]: 'summarize_and_replace' });
-      console.log(`%c[Service Worker] Opened Watch Tab ${newTab.id}, set pendingAction = summarize_and_replace`, 'color: #8b5cf6;');
-    });
-    return;
+    (async () => {
+      try {
+        const service = await ensureAgyDefaultMigrated();
+        if (service === 'antigravity' || service === 'agy') {
+          const result = await sendPromptToAgySession({
+            videoUrl: message.videoUrl,
+            videoId: message.videoId,
+            videoTitle: message.videoTitle || ''
+          }, senderTabId, false);
+          sendResponse(result);
+          return;
+        }
+        const newTab = await chrome.tabs.create({
+          url: message.videoUrl,
+          active: true
+        });
+        const storageKey = `pendingAction_${newTab.id}`;
+        await chrome.storage.session.set({ [storageKey]: 'summarize_and_replace' });
+        console.log(`%c[Service Worker] Opened Watch Tab ${newTab.id}, set pendingAction = summarize_and_replace`, 'color: #8b5cf6;');
+        sendResponse({ ok: true });
+      } catch (err) {
+        console.error('[Service Worker] summarizeYouTubeFromHome error:', err);
+        sendResponse({ ok: false, error: err?.message || String(err) });
+      }
+    })();
+    return true;
   }
 
   if (message.type === 'extractedText') {
-    let mode = 'open_tab';
-    if (senderTabId) {
-      const storageKey = `pendingAction_${senderTabId}`;
-      const stored = await chrome.storage.session.get(storageKey);
-      if (stored && stored[storageKey]) {
-        mode = stored[storageKey];
-        await chrome.storage.session.remove(storageKey);
-      }
-    }
-
-    console.group(`%c[Service Worker] Transcript Extraction Received (Tab ${senderTabId || '?'})`, 'color: #10b981; font-weight: bold; font-size: 13px;');
-    console.log('Video Title:', message.videoTitle || 'N/A');
-    console.log('Video URL:', message.videoUrl || sender?.tab?.url || 'N/A');
-    console.log('Video Duration:', message.videoDuration || 'N/A');
-    console.log('Transcript Status:', message.transcriptStatus || 'N/A');
-    console.log('Warning Banner (Truncated?):', message.hasWarning ? '⚠️ YES' : '✓ NO (Complete)');
-    console.log('Transcript Text Length:', message.transcriptText?.length || 0, 'chars');
-    console.log('Total Output Payload Length:', message.text?.length || 0, 'chars');
-    console.log('Target Action Mode:', mode);
-    console.groupEnd();
-
-    if (mode === 'copy_prompt') {
+    (async () => {
+      let mode = 'open_tab';
       if (senderTabId) {
-        const isWarning = !!message.hasWarning;
-        const label = isWarning ? 'Prompt (⚠️ Notice)' : 'Prompt';
-        try {
-          await chrome.scripting.executeScript({
-            target: { tabId: senderTabId },
-            func: copyToClipboardWithToast,
-            args: [message.text, label, isWarning]
-          });
-
-          chrome.action.setBadgeText({ text: isWarning ? '!' : '✓', tabId: senderTabId });
-          chrome.action.setBadgeBackgroundColor({ color: isWarning ? '#f59e0b' : '#10b981', tabId: senderTabId });
-          setTimeout(() => {
-            chrome.action.setBadgeText({ text: '', tabId: senderTabId });
-          }, 2500);
-        } catch (err) {
-          console.error("Failed to copy prompt to clipboard:", err);
+        const storageKey = `pendingAction_${senderTabId}`;
+        const stored = await chrome.storage.session.get(storageKey);
+        if (stored && stored[storageKey]) {
+          mode = stored[storageKey];
+          await chrome.storage.session.remove(storageKey);
         }
       }
-      return;
-    }
 
-    if (mode === 'copy_content') {
-      if (senderTabId) {
-        const textToCopy = message.contentOnly || message.text;
-        const isWarning = !!message.hasWarning;
-        const label = isWarning ? 'Content (⚠️ Notice)' : 'Content';
-        try {
-          await chrome.scripting.executeScript({
-            target: { tabId: senderTabId },
-            func: copyToClipboardWithToast,
-            args: [textToCopy, label, isWarning]
-          });
+      console.group(`%c[Service Worker] Transcript Extraction Received (Tab ${senderTabId || '?'})`, 'color: #10b981; font-weight: bold; font-size: 13px;');
+      console.log('Video Title:', message.videoTitle || 'N/A');
+      console.log('Video URL:', message.videoUrl || sender?.tab?.url || 'N/A');
+      console.log('Video Duration:', message.videoDuration || 'N/A');
+      console.log('Transcript Status:', message.transcriptStatus || 'N/A');
+      console.log('Warning Banner (Truncated?):', message.hasWarning ? '⚠️ YES' : '✓ NO (Complete)');
+      console.log('Transcript Text Length:', message.transcriptText?.length || 0, 'chars');
+      console.log('Total Output Payload Length:', message.text?.length || 0, 'chars');
+      console.log('Target Action Mode:', mode);
+      console.groupEnd();
 
-          chrome.action.setBadgeText({ text: isWarning ? '!' : '✓', tabId: senderTabId });
-          chrome.action.setBadgeBackgroundColor({ color: isWarning ? '#f59e0b' : '#10b981', tabId: senderTabId });
-          setTimeout(() => {
-            chrome.action.setBadgeText({ text: '', tabId: senderTabId });
-          }, 2500);
-        } catch (err) {
-          console.error("Failed to copy content to clipboard:", err);
+      if (mode === 'copy_prompt') {
+        if (senderTabId) {
+          const isWarning = !!message.hasWarning;
+          const label = isWarning ? 'Prompt (⚠️ Notice)' : 'Prompt';
+          try {
+            await chrome.scripting.executeScript({
+              target: { tabId: senderTabId },
+              func: copyToClipboardWithToast,
+              args: [message.text, label, isWarning]
+            });
+
+            chrome.action.setBadgeText({ text: isWarning ? '!' : '✓', tabId: senderTabId });
+            chrome.action.setBadgeBackgroundColor({ color: isWarning ? '#f59e0b' : '#10b981', tabId: senderTabId });
+            setTimeout(() => {
+              chrome.action.setBadgeText({ text: '', tabId: senderTabId });
+            }, 2500);
+          } catch (err) {
+            console.error("Failed to copy prompt to clipboard:", err);
+          }
         }
+        return;
       }
-      return;
-    }
 
-    if (mode === 'send_to_agy') {
-      await sendPromptToAgySession(message, senderTabId, false);
-      return;
-    }
+      if (mode === 'copy_content') {
+        if (senderTabId) {
+          const textToCopy = message.contentOnly || message.text;
+          const isWarning = !!message.hasWarning;
+          const label = isWarning ? 'Content (⚠️ Notice)' : 'Content';
+          try {
+            await chrome.scripting.executeScript({
+              target: { tabId: senderTabId },
+              func: copyToClipboardWithToast,
+              args: [textToCopy, label, isWarning]
+            });
 
-    if (mode === 'summarize_and_replace' || mode === 'summarize_and_replace_running') {
-      if (senderTabId) {
-        const service = await ensureAgyDefaultMigrated();
-        if (service === 'antigravity' || service === 'agy') {
-          await sendPromptToAgySession(message, senderTabId, true);
-          return;
+            chrome.action.setBadgeText({ text: isWarning ? '!' : '✓', tabId: senderTabId });
+            chrome.action.setBadgeBackgroundColor({ color: isWarning ? '#f59e0b' : '#10b981', tabId: senderTabId });
+            setTimeout(() => {
+              chrome.action.setBadgeText({ text: '', tabId: senderTabId });
+            }, 2500);
+          } catch (err) {
+            console.error("Failed to copy content to clipboard:", err);
+          }
         }
-        const url = SERVICE_URLS[service] || SERVICE_URLS.claude;
-        console.log(`%c[Service Worker] Navigating Tab ${senderTabId} to AI provider (${service}): ${url}`, 'color: #8b5cf6; font-weight: bold;');
-        const storageKey = `extractedText_${senderTabId}`;
-        chrome.storage.session.set({ [storageKey]: message.text }, () => {
-          chrome.tabs.update(senderTabId, { url: url });
-        });
+        return;
       }
-      return;
-    }
 
-    // Default: 'open_tab'
-    chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
+      if (mode === 'send_to_agy') {
+        await sendPromptToAgySession(message, senderTabId, false);
+        return;
+      }
+
+      if (mode === 'summarize_and_replace' || mode === 'summarize_and_replace_running') {
+        if (senderTabId) {
+          const service = await ensureAgyDefaultMigrated();
+          if (service === 'antigravity' || service === 'agy') {
+            await sendPromptToAgySession(message, senderTabId, true);
+            return;
+          }
+          const url = SERVICE_URLS[service] || SERVICE_URLS.claude;
+          console.log(`%c[Service Worker] Navigating Tab ${senderTabId} to AI provider (${service}): ${url}`, 'color: #8b5cf6; font-weight: bold;');
+          const storageKey = `extractedText_${senderTabId}`;
+          await chrome.storage.session.set({ [storageKey]: message.text });
+          await chrome.tabs.update(senderTabId, { url: url });
+        }
+        return;
+      }
+
+      // Default: 'open_tab'
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
       const service = await ensureAgyDefaultMigrated();
       if (service === 'antigravity' || service === 'agy') {
         await sendPromptToAgySession(message, senderTabId || (tabs && tabs[0]?.id), false);
@@ -636,30 +729,31 @@ chrome.runtime.onMessage.addListener(async (message, sender, sendResponse) => {
       const targetIndex = (tabs && tabs[0]) ? tabs[0].index : 0;
       console.log(`%c[Service Worker] Opening new AI tab for provider (${service}): ${url}`, 'color: #8b5cf6; font-weight: bold;');
 
-      chrome.tabs.create({
+      const newTab = await chrome.tabs.create({
         url: url,
         index: targetIndex + 1,
         active: false
-      }, (newTab) => {
-        const storageKey = `extractedText_${newTab.id}`;
-        chrome.storage.session.set({ [storageKey]: message.text });
       });
-    });
+      const storageKey = `extractedText_${newTab.id}`;
+      await chrome.storage.session.set({ [storageKey]: message.text });
+    })();
   } else if (message.type === 'extractionError') {
-    console.error(`%c[Service Worker] Extraction error on Tab ${senderTabId}:`, message.error, message.details);
-    if (senderTabId) {
-      const storageKey = `pendingAction_${senderTabId}`;
-      const stored = await chrome.storage.session.get(storageKey);
-      if (stored && (stored[storageKey] === 'summarize_and_close' || stored[storageKey] === 'summarize_and_close_running')) {
-        chrome.tabs.remove(senderTabId).catch(() => {});
+    (async () => {
+      console.error(`%c[Service Worker] Extraction error on Tab ${senderTabId}:`, message.error, message.details);
+      if (senderTabId) {
+        const storageKey = `pendingAction_${senderTabId}`;
+        const stored = await chrome.storage.session.get(storageKey);
+        if (stored && (stored[storageKey] === 'summarize_and_close' || stored[storageKey] === 'summarize_and_close_running')) {
+          chrome.tabs.remove(senderTabId).catch(() => {});
+        }
+        await chrome.storage.session.remove(storageKey);
+        chrome.action.setBadgeText({ text: '!', tabId: senderTabId });
+        chrome.action.setBadgeBackgroundColor({ color: '#ef4444', tabId: senderTabId });
+        setTimeout(() => {
+          chrome.action.setBadgeText({ text: '', tabId: senderTabId });
+        }, 2000);
       }
-      await chrome.storage.session.remove(storageKey);
-      chrome.action.setBadgeText({ text: '!', tabId: senderTabId });
-      chrome.action.setBadgeBackgroundColor({ color: '#ef4444', tabId: senderTabId });
-      setTimeout(() => {
-        chrome.action.setBadgeText({ text: '', tabId: senderTabId });
-      }, 2000);
-    }
+    })();
   }
 });
 

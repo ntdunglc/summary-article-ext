@@ -1032,15 +1032,33 @@ ${transcriptText}
                     videoTitle: videoTitle
                 };
 
-                const done = () => btn.classList.remove('is-loading');
+                let finished = false;
+                const done = (res) => {
+                    if (finished) return;
+                    finished = true;
+                    btn.classList.remove('is-loading');
+                    const runtimeErr = typeof chrome !== 'undefined' ? chrome.runtime?.lastError?.message : null;
+                    const errMsg = runtimeErr || (res && res.ok === false ? (res.error || 'AGY bridge error') : null);
+                    if (errMsg) {
+                        const prevTitle = btn.title;
+                        btn.title = errMsg;
+                        btn.style.background = 'rgba(185, 28, 28, 0.92)';
+                        btn.style.borderColor = 'rgba(248, 113, 113, 0.85)';
+                        setTimeout(() => {
+                            btn.title = prevTitle;
+                            btn.style.background = '';
+                            btn.style.borderColor = '';
+                        }, 5000);
+                    }
+                };
                 if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
                     chrome.runtime.sendMessage(payload, done);
                 } else if (typeof browser !== 'undefined' && browser.runtime?.sendMessage) {
-                    browser.runtime.sendMessage(payload).finally(done);
+                    browser.runtime.sendMessage(payload).then(done, (e) => done({ ok: false, error: e?.message || String(e) }));
                 }
 
-                // Automatic safety reset after 6 seconds
-                setTimeout(done, 6000);
+                // Automatic safety reset after 25 seconds (transcript fallback can take 6-10s)
+                setTimeout(() => done(), 25000);
             });
 
             const computedStyle = window.getComputedStyle(hostContainer);

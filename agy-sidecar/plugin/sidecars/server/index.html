@@ -17,7 +17,10 @@
           <strong>YouTube Digest</strong>
           <span id="status" class="muted" aria-live="polite"></span>
         </div>
-        <button id="refresh" type="button" class="btn-secondary" title="Check the subscriptions feed now">Check now</button>
+        <div class="bar-actions">
+          <button id="archive-dups" type="button" class="btn-secondary btn-sm" title="Archive duplicate active Summary sessions in AGY">Archive dups</button>
+          <button id="refresh" type="button" class="btn-secondary" title="Check the subscriptions feed now">Check now</button>
+        </div>
       </header>
       <div role="tablist" aria-label="Video lists" class="filters">
         <button role="tab" id="f-done" aria-selected="true" aria-controls="items" data-filter="done">Summaries <span class="count" id="c-done"></span></button>

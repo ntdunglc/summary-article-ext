@@ -56,13 +56,37 @@ function loadState() {
   catch { return { videos: {}, log: [], lastScrapeAt: null, nextScrapeAt: null }; }
 }
 let saveTimer = null;
+function saveNow() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  const tmp = STATE_FILE + '.tmp';
+  writeFileSync(tmp, JSON.stringify(state, null, 1));
+  renameSync(tmp, STATE_FILE);
+}
 function save() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    const tmp = STATE_FILE + '.tmp';
-    writeFileSync(tmp, JSON.stringify(state, null, 1));
-    renameSync(tmp, STATE_FILE);
+    saveNow();
   }, 200);
+}
+function recordSessionKey(key, { conversationId, videoId = null, url = '', title = '' }) {
+  if (!key || !conversationId) return;
+  state.sessionsByKey = state.sessionsByKey || {};
+  const prev = state.sessionsByKey[key];
+  const history = Array.isArray(prev?.history) ? [...prev.history] : [];
+  if (prev?.conversationId && prev.conversationId !== conversationId && !history.includes(prev.conversationId)) {
+    history.push(prev.conversationId);
+  }
+  state.sessionsByKey[key] = {
+    conversationId,
+    videoId: videoId || prev?.videoId || null,
+    url: url || prev?.url || '',
+    title: title || prev?.title || '',
+    createdAt: prev?.conversationId === conversationId ? (prev.createdAt || Date.now()) : Date.now(),
+    updatedAt: Date.now(),
+    ...(history.length ? { history } : {}),
+  };
+  saveNow();
 }
 function log(msg) {
   const line = `${new Date().toISOString()} ${msg}`;
@@ -687,6 +711,74 @@ async function lsRpc(method, body) {
   return json;
 }
 
+async function conversationRpc(method, body) {
+  const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  if (!addr || !csrf) throw new Error('ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN not set');
+  const res = await fetch(`http://${addr}/product.v1.ConversationService/${method}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Connect-Protocol-Version': '1',
+      'x-antigravity-csrf-token': csrf,
+    },
+    body: JSON.stringify(body || {}),
+  });
+  const text = await res.text();
+  let json = {};
+  try { json = text ? JSON.parse(text) : {}; } catch { json = { raw: text }; }
+  if (!res.ok) {
+    const err = new Error(json?.message || `ConversationService.${method} HTTP ${res.status}`);
+    err.status = res.status;
+    err.code = json?.code || '';
+    throw err;
+  }
+  return json;
+}
+
+const CONVERSATIONS_DIR = join(homedir(), '.gemini', 'antigravity', 'conversations');
+const ANNOTATIONS_DIR = join(homedir(), '.gemini', 'antigravity', 'annotations');
+
+function localConversationExists(id) {
+  if (!id || !/^[A-Za-z0-9_-]{8,}$/.test(id)) return false;
+  return existsSync(join(CONVERSATIONS_DIR, `${id}.db`)) || existsSync(join(ANNOTATIONS_DIR, `${id}.pbtxt`));
+}
+
+function localConversationArchived(id) {
+  try {
+    const p = join(ANNOTATIONS_DIR, `${id}.pbtxt`);
+    if (!existsSync(p)) return false;
+    return /\barchived:\s*true\b/.test(readFileSync(p, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+async function checkConversationStatus(id) {
+  if (!id) return { exists: false, archived: false };
+  try {
+    const res = await conversationRpc('GetConversation', { conversationId: id });
+    const conv = res?.conversation;
+    if (conv?.id) {
+      return {
+        exists: true,
+        archived: !!conv.annotations?.archived,
+        title: conv.annotations?.title || conv.state?.summary || '',
+      };
+    }
+  } catch (err) {
+    if (err?.status === 404 || err?.code === 'not_found') {
+      return { exists: false, archived: false };
+    }
+    log(`GetConversation(${id.slice(0, 8)}) warning: ${err?.message || err}`);
+  }
+  // Fallback to local disk presence so transient RPC errors never lose persisted dedup
+  if (localConversationExists(id)) {
+    return { exists: true, archived: localConversationArchived(id), title: '' };
+  }
+  return { exists: false, archived: false };
+}
+
 let cachedSummariesProjectId = null;
 async function ensureSummariesProject() {
   if (cachedSummariesProjectId) return cachedSummariesProjectId;
@@ -770,63 +862,181 @@ async function getActiveTrajectories() {
   try {
     const res = await lsRpc('GetAllCascadeTrajectories', {});
     return res.trajectorySummaries || {};
-  } catch {
+  } catch (err) {
+    log(`GetAllCascadeTrajectories warning: ${err?.message || err}`);
     return {};
   }
 }
 
-async function findExistingConversation({ conversationId, videoId, url, title } = {}) {
+const CONVERSATIONS_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedConversations = null;
+let cachedConversationsAt = 0;
+let conversationsRefreshPromise = null;
+
+function upsertCachedConversation({ id, title = '', summary = '', archived = false, createTimeMs = Date.now(), timeMs = Date.now() }) {
+  if (!id || !Array.isArray(cachedConversations)) return;
+  const idx = cachedConversations.findIndex((c) => c.id === id);
+  const rec = { id, title, summary, archived: !!archived, createTimeMs, timeMs };
+  if (idx >= 0) cachedConversations[idx] = { ...cachedConversations[idx], ...rec };
+  else cachedConversations.unshift(rec);
+}
+
+async function listAllConversations({ forceFresh = false } = {}) {
+  const now = Date.now();
+  if (!forceFresh && Array.isArray(cachedConversations)) {
+    // Serve immediately from memory; refresh stale cache in the background without blocking clicks
+    if (now - cachedConversationsAt > CONVERSATIONS_CACHE_TTL_MS && !conversationsRefreshPromise) {
+      listAllConversations({ forceFresh: true }).catch(() => {});
+    }
+    return cachedConversations;
+  }
+  if (conversationsRefreshPromise) return conversationsRefreshPromise;
+
+  conversationsRefreshPromise = (async () => {
+    const out = [];
+    let pageToken = '';
+    try {
+      for (let page = 0; page < 25; page++) {
+        const body = { pageSize: 100, includeArchived: true };
+        if (pageToken) body.pageToken = pageToken;
+        const res = await conversationRpc('ListConversations', body);
+        const batch = res?.conversations || [];
+        for (const c of batch) {
+          if (!c?.id) continue;
+          out.push({
+            id: c.id,
+            title: c.annotations?.title || c.state?.summary || '',
+            summary: c.state?.summary || '',
+            archived: !!c.annotations?.archived,
+            createTimeMs: Date.parse(c.metadata?.createTime || '') || 0,
+            timeMs: Date.parse(c.state?.updateTime || c.metadata?.createTime || '') || 0,
+          });
+        }
+        pageToken = res?.nextPageToken || '';
+        if (!pageToken || batch.length === 0) break;
+      }
+      if (out.length > 0) {
+        cachedConversations = out;
+        cachedConversationsAt = Date.now();
+        return out;
+      }
+    } catch (err) {
+      log(`ListConversations warning: ${err?.message || err}`);
+    }
+    // Fallback to legacy GetAllCascadeTrajectories if ConversationService is unavailable
+    const summaries = await getActiveTrajectories();
+    const fallback = Object.entries(summaries).map(([cid, info]) => ({
+      id: cid,
+      title: info.annotations?.title || info.summary || '',
+      summary: info.summary || '',
+      archived: !!info.annotations?.archived,
+      createTimeMs: Date.parse(info.createdTime || '') || 0,
+      timeMs: Date.parse(info.lastModifiedTime || info.createdTime || '') || 0,
+    }));
+    if (fallback.length > 0) {
+      cachedConversations = fallback;
+      cachedConversationsAt = Date.now();
+    }
+    return cachedConversations || fallback;
+  })();
+
+  try {
+    return await conversationsRefreshPromise;
+  } finally {
+    conversationsRefreshPromise = null;
+  }
+}
+
+async function findExistingConversationDetailed({ conversationId, videoId, url, title } = {}) {
   state.sessionsByKey = state.sessionsByKey || {};
-  const summaries = await getActiveTrajectories();
-  const isValid = (id) => id && summaries[id] && !summaries[id].annotations?.archived;
-
-  if (isValid(conversationId)) return conversationId;
-  if (videoId && isValid(state.videos[videoId]?.conversationId)) return state.videos[videoId].conversationId;
-  if (videoId && isValid(state.sessionsByKey[`yt:${videoId}`]?.conversationId)) return state.sessionsByKey[`yt:${videoId}`].conversationId;
-
   const urlKey = normalizeUrlKey(url);
-  if (urlKey && isValid(state.sessionsByKey[urlKey]?.conversationId)) return state.sessionsByKey[urlKey].conversationId;
 
+  // 1. Authoritative O(1) lookup against persisted videoId / urlKey / explicit conversationId.
+  //    Reuse even if archived (unless the conversation was permanently deleted) so already-sent
+  //    videos are never silently re-summarized.
+  const candidateIds = [];
+  const pushCandidate = (id) => {
+    if (id && !candidateIds.includes(id)) candidateIds.push(id);
+  };
+  pushCandidate(conversationId);
+  if (videoId) {
+    pushCandidate(state.videos[videoId]?.conversationId);
+    const ytRec = state.sessionsByKey[`yt:${videoId}`];
+    pushCandidate(ytRec?.conversationId);
+    if (Array.isArray(ytRec?.history)) {
+      for (const hid of ytRec.history) pushCandidate(hid);
+    }
+  }
+  if (urlKey) {
+    const urlRec = state.sessionsByKey[urlKey];
+    pushCandidate(urlRec?.conversationId);
+    if (Array.isArray(urlRec?.history)) {
+      for (const hid of urlRec.history) pushCandidate(hid);
+    }
+  }
+
+  let archivedFallback = null;
+  for (const cid of candidateIds) {
+    const status = await checkConversationStatus(cid);
+    if (status.exists) {
+      if (!status.archived) return { id: cid, archived: false };
+      if (!archivedFallback) archivedFallback = { id: cid, archived: true };
+    }
+  }
+  if (archivedFallback) return archivedFallback;
+
+  // 2. Fallback title scan from in-memory conversation cache (instant; warmed at startup & refreshed in background)
   const targetNorm = normTitle(title);
   if (targetNorm && targetNorm.length >= 6) {
-    let bestId = null;
-    let bestTime = 0;
-    for (const [cid, info] of Object.entries(summaries)) {
-      if (info.annotations?.archived) continue;
-      const sNorm = normTitle(info.summary || info.annotations?.title || '');
+    const allConvs = Array.isArray(cachedConversations)
+      ? await listAllConversations()
+      : (listAllConversations().catch(() => {}), []);
+    let bestActive = null;
+    let bestArchived = null;
+    for (const c of allConvs) {
+      const sNorm = normTitle(c.title || c.summary || '');
       if (!sNorm) continue;
       if (sNorm === targetNorm || (targetNorm.length >= 15 && (sNorm.startsWith(targetNorm.slice(0, 35)) || targetNorm.startsWith(sNorm.slice(0, 35))))) {
-        const t = Date.parse(info.lastModifiedTime || info.createdTime || '') || 0;
-        if (t >= bestTime) {
-          bestTime = t;
-          bestId = cid;
+        if (!c.archived) {
+          if (!bestActive || c.timeMs >= bestActive.timeMs) bestActive = c;
+        } else {
+          if (!bestArchived || c.timeMs >= bestArchived.timeMs) bestArchived = c;
         }
       }
     }
-    if (bestId) return bestId;
+    if (bestActive) return { id: bestActive.id, archived: false };
+    if (bestArchived) return { id: bestArchived.id, archived: true };
   }
   return null;
 }
 
+async function findExistingConversation(opts = {}) {
+  const res = await findExistingConversationDetailed(opts);
+  return res?.id || null;
+}
+
 async function backfillConversations() {
-  const summaries = await getActiveTrajectories();
-  const entries = Object.entries(summaries).filter(([, info]) => !info.annotations?.archived);
-  if (!entries.length) return;
+  const allConvs = await listAllConversations();
+  if (!allConvs.length) return;
+  const byId = new Map(allConvs.map((c) => [c.id, c]));
   let linked = 0;
   state.sessionsByKey = state.sessionsByKey || {};
   for (const v of Object.values(state.videos)) {
-    if (v.conversationId && summaries[v.conversationId] && !summaries[v.conversationId].annotations?.archived) {
-      state.sessionsByKey[`yt:${v.id}`] = { conversationId: v.conversationId, videoId: v.id, title: v.title, createdAt: v.updatedAt || Date.now() };
+    if (v.conversationId && byId.has(v.conversationId)) {
+      if (!state.sessionsByKey[`yt:${v.id}`]) {
+        state.sessionsByKey[`yt:${v.id}`] = { conversationId: v.conversationId, videoId: v.id, title: v.title, createdAt: v.updatedAt || Date.now() };
+        linked++;
+      }
       continue;
     }
     const vNorm = normTitle(v.title);
     if (!vNorm || vNorm.length < 6) continue;
-    for (const [cid, info] of entries) {
-      const sNorm = normTitle(info.summary || info.annotations?.title || '');
+    for (const c of allConvs) {
+      const sNorm = normTitle(c.title || c.summary || '');
       if (!sNorm) continue;
       if (sNorm === vNorm || (vNorm.length >= 15 && (sNorm.startsWith(vNorm.slice(0, 35)) || vNorm.startsWith(sNorm.slice(0, 35))))) {
-        v.conversationId = cid;
-        state.sessionsByKey[`yt:${v.id}`] = { conversationId: cid, videoId: v.id, title: v.title, createdAt: Date.now() };
+        v.conversationId = c.id;
+        state.sessionsByKey[`yt:${v.id}`] = { conversationId: c.id, videoId: v.id, title: v.title, createdAt: Date.now() };
         linked++;
         break;
       }
@@ -834,7 +1044,7 @@ async function backfillConversations() {
   }
   if (linked > 0) {
     log(`Linked ${linked} existing AGY conversation(s) to digest library videos`);
-    save();
+    saveNow();
   }
 }
 
@@ -998,6 +1208,8 @@ Create a **concise, high-signal walkthrough** of the video's major themes so the
 
 *(Continue this pattern for the entire video)*`;
 
+const inFlightAgySessions = new Map();
+
 const agySessionHandler = async (data) => {
   const rawPrompt = String(data?.prompt || '').trim();
   const sourceUrl = data?.url || data?.videoUrl || extractSourceUrl(rawPrompt) || '';
@@ -1006,86 +1218,93 @@ const agySessionHandler = async (data) => {
   const videoId = data?.videoId || extractYouTubeId(sourceUrl) || null;
   if (!rawPrompt && !videoId) return { ok: false, error: 'Missing prompt or videoId' };
 
-  let prompt = rawPrompt.replace(
-    /### Timestamped Walkthrough[\s\S]*?\*\(Continue this (?:strict )?pattern for the entire video\)\*/i,
-    CONCISE_WALKTHROUGH_TEMPLATE
-  );
   let rawTitle = String(data?.title || state.videos[videoId]?.title || 'Summary').trim().replace(/\s+/g, ' ');
   let title = rawTitle.length > 80 ? rawTitle.slice(0, 80) : rawTitle;
-  const requestedModel = (!data?.model || data?.model === 'flash' || data?.model === 'hydrogen') ? 'neon' : data.model;
-  const { modelKey, planModel } = resolvePlanModel(requestedModel);
   const urlKey = videoId ? `yt:${videoId}` : normalizeUrlKey(sourceUrl) || `title:${normTitle(title)}`;
 
-  // Deduplicate unless force=true
-  if (!data?.force) {
-    const existingId = await findExistingConversation({
-      videoId,
-      url: sourceUrl,
-      title: title !== 'Summary' ? title : '',
-    });
-    if (existingId) {
-      log(`Reusing existing AGY session ${existingId} for: ${title}`);
-      if (videoId && state.videos[videoId]) {
-        state.videos[videoId].conversationId = existingId;
-      }
-      state.sessionsByKey = state.sessionsByKey || {};
-      state.sessionsByKey[urlKey] = { conversationId: existingId, videoId, url: sourceUrl, title, createdAt: Date.now() };
-      save();
-      if (data?.focusApp) {
-        openAgyHandler({ id: existingId }).catch(() => {});
-      }
-      return {
-        ok: true,
-        reused: true,
-        conversationId: existingId,
-        workspace: 'summaries',
-        model: modelKey,
-        modelEnum: planModel,
-        modelDisplayName: MODEL_DISPLAY_MAP[planModel] || 'Gemini 4 Neon (High)',
-        title,
-        conversationLink: `conversation://${existingId}`,
-        openAppUrl: `http://127.0.0.1:8787/api/open-agy?id=${encodeURIComponent(existingId)}`,
-      };
-    }
-
-    // Also check if the YouTube video already has a completed report on disk from YouTube Digest
-    if (videoId && existsSync(reportPath(videoId))) {
-      log(`Video ${videoId} already has report on disk; seeding AGY session from ${reportPath(videoId)}`);
-      const seedPrompt = `The YouTube video "${title}" (https://www.youtube.com/watch?v=${videoId}) has already been summarized in the YouTube Digest library.\n\nRead the existing summary report at ${reportPath(videoId)} and output it directly so we don't waste quota re-summarizing. Stand by for any follow-up questions.`;
-      const seeded = await startDirectCascade({
-        title,
-        prompt: seedPrompt,
-        prefix: 'Summary',
-        modelKey,
-        focusApp: !!data?.focusApp,
-      });
-      if (seeded.ok && seeded.conversationId) {
-        if (state.videos[videoId]) state.videos[videoId].conversationId = seeded.conversationId;
-        state.sessionsByKey = state.sessionsByKey || {};
-        state.sessionsByKey[`yt:${videoId}`] = { conversationId: seeded.conversationId, videoId, url: sourceUrl, title, createdAt: Date.now() };
-        save();
-      }
-      return { ...seeded, reused: true, seededFromReport: true };
-    }
+  // Coalesce concurrent requests for the same video/URL while transcript fetch or StartCascade is in flight
+  if (!data?.force && inFlightAgySessions.has(urlKey)) {
+    log(`Coalescing concurrent AGY session request for ${urlKey}`);
+    const res = await inFlightAgySessions.get(urlKey);
+    return res?.ok ? { ...res, reused: true } : res;
   }
 
-  // If this is a YouTube video without an embedded <transcript> (e.g. clicked directly from a YouTube card without opening a tab!),
-  // fetch the transcript + metadata in ~1s in the background via youtube-transcript-api.
-  if (videoId && !/<transcript>[\s\S]{100,}<\/transcript>/i.test(prompt)) {
-    log(`Fast background transcript fetch for YouTube video ${videoId}...`);
-    const ytData = await fetchYouTubeFast(videoId);
-    if (ytData?.ok && ytData.transcript) {
-      if (ytData.title && (!data?.title || data.title === 'Summary')) {
-        rawTitle = ytData.title.trim().replace(/\s+/g, ' ');
-        title = rawTitle.length > 80 ? rawTitle.slice(0, 80) : rawTitle;
+  const runPromise = (async () => {
+    let prompt = rawPrompt.replace(
+      /### Timestamped Walkthrough[\s\S]*?\*\(Continue this (?:strict )?pattern for the entire video\)\*/i,
+      CONCISE_WALKTHROUGH_TEMPLATE
+    );
+    const requestedModel = (!data?.model || data?.model === 'flash' || data?.model === 'hydrogen') ? 'neon' : data.model;
+    const { modelKey, planModel } = resolvePlanModel(requestedModel);
+
+    // Deduplicate unless force=true
+    if (!data?.force) {
+      const existing = await findExistingConversationDetailed({
+        videoId,
+        url: sourceUrl,
+        title: title !== 'Summary' ? title : '',
+      });
+      if (existing?.id) {
+        const existingId = existing.id;
+        log(`Reusing existing AGY session ${existingId}${existing.archived ? ' (archived)' : ''} for: ${title}`);
+        if (videoId && state.videos[videoId]) {
+          state.videos[videoId].conversationId = existingId;
+        }
+        recordSessionKey(urlKey, { conversationId: existingId, videoId, url: sourceUrl, title });
+        if (data?.focusApp) {
+          openAgyHandler({ id: existingId }).catch(() => {});
+        }
+        return {
+          ok: true,
+          reused: true,
+          archived: !!existing.archived,
+          conversationId: existingId,
+          workspace: 'summaries',
+          model: modelKey,
+          modelEnum: planModel,
+          modelDisplayName: MODEL_DISPLAY_MAP[planModel] || 'Gemini 4 Neon (High)',
+          title,
+          conversationLink: `conversation://${existingId}`,
+          openAppUrl: `http://127.0.0.1:8787/api/open-agy?id=${encodeURIComponent(existingId)}`,
+        };
       }
-      const tmpl = getYouTubePromptTemplate();
-      const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
-      const descUrls = [...new Set((ytData.description?.match(/https?:\/\/[^\s<>")\]]+/g) || []))];
-      const footnotesBlock = descUrls.length
-        ? `\nHere are the URLs found in the description:\n${descUrls.map((u, i) => `[${i + 1}] ${u}`).join('\n')}\n`
-        : '';
-      prompt = `${tmpl}
+
+      // Also check if the YouTube video already has a completed report on disk from YouTube Digest
+      if (videoId && existsSync(reportPath(videoId))) {
+        log(`Video ${videoId} already has report on disk; seeding AGY session from ${reportPath(videoId)}`);
+        const seedPrompt = `The YouTube video "${title}" (https://www.youtube.com/watch?v=${videoId}) has already been summarized in the YouTube Digest library.\n\nRead the existing summary report at ${reportPath(videoId)} and output it directly so we don't waste quota re-summarizing. Stand by for any follow-up questions.`;
+        const seeded = await startDirectCascade({
+          title,
+          prompt: seedPrompt,
+          prefix: 'Summary',
+          modelKey,
+          focusApp: !!data?.focusApp,
+        });
+        if (seeded.ok && seeded.conversationId) {
+          if (state.videos[videoId]) state.videos[videoId].conversationId = seeded.conversationId;
+          recordSessionKey(`yt:${videoId}`, { conversationId: seeded.conversationId, videoId, url: sourceUrl, title });
+        }
+        return { ...seeded, reused: true, seededFromReport: true };
+      }
+    }
+
+    // If this is a YouTube video without an embedded <transcript> (e.g. clicked directly from a YouTube card without opening a tab!),
+    // fetch the transcript + metadata in ~1s in the background via youtube-transcript-api.
+    if (videoId && !/<transcript>[\s\S]{100,}<\/transcript>/i.test(prompt)) {
+      log(`Fast background transcript fetch for YouTube video ${videoId}...`);
+      const ytData = await fetchYouTubeFast(videoId);
+      if (ytData?.ok && ytData.transcript) {
+        if (ytData.title && (!data?.title || data.title === 'Summary')) {
+          rawTitle = ytData.title.trim().replace(/\s+/g, ' ');
+          title = rawTitle.length > 80 ? rawTitle.slice(0, 80) : rawTitle;
+        }
+        const tmpl = getYouTubePromptTemplate();
+        const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+        const descUrls = [...new Set((ytData.description?.match(/https?:\/\/[^\s<>")\]]+/g) || []))];
+        const footnotesBlock = descUrls.length
+          ? `\nHere are the URLs found in the description:\n${descUrls.map((u, i) => `[${i + 1}] ${u}`).join('\n')}\n`
+          : '';
+        prompt = `${tmpl}
 ### Video Metadata
 **Title:** ${ytData.title || title}
 **Channel:** ${ytData.channel || 'N/A'}
@@ -1102,37 +1321,121 @@ Here is the transcript:
 <transcript>
 ${ytData.transcript}
 </transcript>`;
-    } else if (!prompt) {
-      const reason = String(ytData?.error || 'captions may be disabled').replace(/\s+/g, ' ').slice(0, 140);
-      log(`Fast background transcript fetch failed for ${videoId}: ${reason}`);
-      return { ok: false, error: `Could not fetch transcript for ${videoId}: ${reason}` };
+      } else if (!prompt) {
+        const reason = String(ytData?.error || 'captions may be disabled').replace(/\s+/g, ' ').slice(0, 140);
+        log(`Fast background transcript fetch failed for ${videoId}: ${reason}`);
+        return { ok: false, error: `Could not fetch transcript for ${videoId}: ${reason}` };
+      }
+    }
+
+    log(`Extension AGY session (${modelKey} -> ${planModel}): ${title}`);
+    try {
+      const started = await startDirectCascade({
+        title,
+        prompt,
+        prefix: 'Summary',
+        modelKey,
+        focusApp: !!data?.focusApp,
+      });
+      if (started.ok && started.conversationId) {
+        if (videoId && state.videos[videoId]) {
+          state.videos[videoId].conversationId = started.conversationId;
+        }
+        recordSessionKey(urlKey, { conversationId: started.conversationId, videoId, url: sourceUrl, title });
+        upsertCachedConversation({ id: started.conversationId, title: `Summary: ${title}`, archived: false });
+      }
+      return { ...started, reused: false };
+    } catch (err) {
+      const errMsg = String(err?.message || err).slice(0, 300);
+      log(`Direct StartCascade error: ${errMsg}`);
+      return { ok: false, error: errMsg };
+    }
+  })();
+
+  inFlightAgySessions.set(urlKey, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    if (inFlightAgySessions.get(urlKey) === runPromise) {
+      inFlightAgySessions.delete(urlKey);
+    }
+  }
+};
+const archiveDuplicatesHandler = async (data = {}) => {
+  const dryRun = data?.dryRun === true || data?.dryRun === '1' || data?.dryRun === 'true';
+  const allConvs = await listAllConversations({ forceFresh: true });
+  const byNorm = new Map();
+  for (const c of allConvs) {
+    if (c.archived) continue;
+    const title = String(c.title || '').trim();
+    if (!/^(?:Summary|YT Digest):/i.test(title)) continue;
+    const k = normTitle(title);
+    if (!k || k.length < 6) continue;
+    if (!byNorm.has(k)) byNorm.set(k, []);
+    byNorm.get(k).push(c);
+  }
+
+  const archived = [];
+  const errors = [];
+  const kept = [];
+  let stateChanged = false;
+
+  for (const [, group] of byNorm.entries()) {
+    if (group.length < 2) continue;
+    group.sort((a, b) => (a.createTimeMs || a.timeMs || 0) - (b.createTimeMs || b.timeMs || 0));
+    const keep = group[0];
+    kept.push({ id: keep.id, title: keep.title });
+    for (const dup of group.slice(1)) {
+      if (dryRun) {
+        archived.push({ id: dup.id, title: dup.title, keptId: keep.id });
+        continue;
+      }
+      try {
+        await conversationRpc('UpdateConversation', {
+          conversationId: dup.id,
+          annotations: { archived: true },
+        });
+        upsertCachedConversation({ id: dup.id, title: dup.title, archived: true });
+        archived.push({ id: dup.id, title: dup.title, keptId: keep.id });
+
+        // Repoint any persisted session key currently pointing at the archived duplicate back to the kept original
+        state.sessionsByKey = state.sessionsByKey || {};
+        for (const [key, rec] of Object.entries(state.sessionsByKey)) {
+          if (rec?.conversationId === dup.id) {
+            const history = Array.isArray(rec.history) ? [...rec.history] : [];
+            if (!history.includes(dup.id)) history.push(dup.id);
+            state.sessionsByKey[key] = { ...rec, conversationId: keep.id, history, updatedAt: Date.now() };
+            stateChanged = true;
+          }
+        }
+        for (const v of Object.values(state.videos || {})) {
+          if (v?.conversationId === dup.id) {
+            v.conversationId = keep.id;
+            stateChanged = true;
+          }
+        }
+      } catch (err) {
+        errors.push({ id: dup.id, title: dup.title, error: err?.message || String(err) });
+      }
     }
   }
 
-  log(`Extension AGY session (${modelKey} -> ${planModel}): ${title}`);
-  try {
-    const started = await startDirectCascade({
-      title,
-      prompt,
-      prefix: 'Summary',
-      modelKey,
-      focusApp: !!data?.focusApp,
-    });
-    if (started.ok && started.conversationId) {
-      state.sessionsByKey = state.sessionsByKey || {};
-      state.sessionsByKey[urlKey] = { conversationId: started.conversationId, videoId, url: sourceUrl, title, createdAt: Date.now() };
-      if (videoId && state.videos[videoId]) {
-        state.videos[videoId].conversationId = started.conversationId;
-      }
-      save();
-    }
-    return { ...started, reused: false };
-  } catch (err) {
-    const errMsg = String(err?.message || err).slice(0, 300);
-    log(`Direct StartCascade error: ${errMsg}`);
-    return { ok: false, error: errMsg };
+  if (stateChanged) saveNow();
+  if (!dryRun && archived.length > 0) {
+    log(`Archived ${archived.length} duplicate AGY summary session(s) across ${kept.length} group(s)`);
   }
+  return {
+    ok: errors.length === 0,
+    dryRun,
+    groups: kept.length,
+    archivedCount: archived.length,
+    archived,
+    errors,
+  };
 };
+app.api('/api/archive-duplicates', archiveDuplicatesHandler, 'GET');
+app.api('/api/archive-duplicates', archiveDuplicatesHandler, 'POST');
+
 app.api('/api/agy-session', agySessionHandler, 'GET');
 app.api('/api/agy-session', agySessionHandler, 'POST');
 
@@ -1200,6 +1503,24 @@ app.run().then((srv) => {
           });
           return;
         }
+        if (req.url?.startsWith('/api/archive-duplicates')) {
+          const u = new URL(req.url, 'http://127.0.0.1:8787');
+          const dryRun = u.searchParams.get('dryRun') === '1' || u.searchParams.get('dryRun') === 'true' || req.method === 'GET';
+          let body = '';
+          req.on('data', (chunk) => { body += chunk; });
+          req.on('end', async () => {
+            try {
+              const payload = body ? JSON.parse(body) : {};
+              const result = await archiveDuplicatesHandler({ dryRun, ...payload });
+              res.writeHead(result.ok ? 200 : 500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify(result));
+            } catch (e) {
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, error: e.message }));
+            }
+          });
+          return;
+        }
         if (req.method === 'POST' && req.url?.startsWith('/api/agy-session')) {
           let body = '';
           req.on('data', (chunk) => { body += chunk; });
@@ -1218,8 +1539,47 @@ app.run().then((srv) => {
         }
         srv.emit('request', req, res);
       });
-      mirror.on('error', () => {});
-      mirror.listen(fixedPort, '127.0.0.1', () => log(`Browser mirror listening on http://127.0.0.1:${fixedPort}`));
+      let mirrorBound = false;
+      let retryAttempts = 0;
+      let retryTimer = null;
+      const tryListenMirror = () => {
+        if (mirrorBound) return;
+        try {
+          mirror.listen(fixedPort, '127.0.0.1');
+        } catch (err) {
+          log(`Browser mirror listen threw on 127.0.0.1:${fixedPort}: ${err?.code || err?.message || err}`);
+        }
+      };
+      mirror.on('listening', () => {
+        mirrorBound = true;
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        log(`Browser mirror listening on http://127.0.0.1:${fixedPort}`);
+      });
+      mirror.on('error', (err) => {
+        const code = err?.code || err?.message || String(err);
+        if (err?.code === 'EADDRINUSE') {
+          retryAttempts += 1;
+          const delayMs = Math.min(5000, 1000 * retryAttempts);
+          if (retryAttempts <= 5 || retryAttempts % 10 === 0) {
+            log(`Browser mirror port 127.0.0.1:${fixedPort} busy (${code}), retrying in ${delayMs}ms (attempt ${retryAttempts})`);
+          }
+          retryTimer = setTimeout(tryListenMirror, delayMs);
+        } else {
+          log(`Browser mirror error on 127.0.0.1:${fixedPort}: ${code}`);
+        }
+      });
+      const shutdownMirror = () => {
+        if (retryTimer) clearTimeout(retryTimer);
+        try { mirror.closeAllConnections?.(); mirror.close(); } catch (_) {}
+        try { srv.closeAllConnections?.(); srv.close(); } catch (_) {}
+        process.exit(0);
+      };
+      process.once('SIGTERM', shutdownMirror);
+      process.once('SIGINT', shutdownMirror);
+      tryListenMirror();
     });
   }
 });

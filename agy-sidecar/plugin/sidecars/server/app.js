@@ -204,6 +204,31 @@ $('#refresh').addEventListener('click', async () => {
   setTimeout(load, 500);
 });
 
+$('#archive-dups').addEventListener('click', async () => {
+  const btn = $('#archive-dups');
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Archiving…';
+  try {
+    const r = await api('/api/archive-duplicates', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dryRun: false }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.ok) throw new Error(j.error || 'Failed');
+    btn.textContent = j.archivedCount > 0 ? `Archived ${j.archivedCount} ✓` : 'No dups ✓';
+    load();
+  } catch {
+    btn.textContent = 'Error';
+  } finally {
+    setTimeout(() => {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }, 2500);
+  }
+});
+
 // Tabs (ARIA tabs pattern with arrow-key navigation)
 const tabs = [...document.querySelectorAll('[role="tab"]')];
 function selectTab(t) {
